@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         Carregador do Hub APOSENTADOS
 // @namespace    tw-hub-loader-aposentados
-// @version      1.3
+// @version      1.4
+// @note         1.4: melhorias: manda o token do painel aberto (X-AP-Tk) e o 403 não apaga mais a cópia guardada.
 // @description  Liga o Ferramentas-Tropas-Hub (⚔️) em QUALQUER página do jogo, fora das abas Tropas/Defesa da tribo (onde os painéis normais já rodam). Puxa o Hub da VPS (pasta hub) e cacheia em IndexedDB (NÃO no localStorage, pra não competir pelo limite de ~5MB). NÃO mexe no Gerenciador estável — instale à parte.
 // @author       APOSENTADOS
 // @match        *://*.tribalwars.com.br/game.php*
@@ -43,6 +44,55 @@
     const NICK_N = String(gd.player.name || '').normalize('NFC').replace(/\s/g, '').toLowerCase();
     const KEY = 'hub-bundle|' + gd.world + '|' + NICK_N;
 
+    // ---- Token do painel (docs/EXIGIR-TOKEN.md) ----------------------------------------------------
+    // O token (HMAC de nick|mundo|janela de 10 min) só o painel APOSENTADOS sabe calcular: o segredo mora no painel ofuscado e
+    // NÃO pode vir para este arquivo (que é aberto). O Tampermonkey não deixa um script ler o armazenamento do outro, então o
+    // carregador PEDE o token ao painel aberto nesta mesma página: evento 'ap-tk-pedido' no document; o painel responde
+    // 'ap-tk-resposta' com { id, tk } (só para o nick e o mundo desta página). Detalhe sempre em texto JSON (passa entre o
+    // sandbox do Tampermonkey e a página em qualquer navegador). Sem painel, ou painel antigo que não responde: segue sem
+    // token, como antes (o servidor em modo observação entrega igual). O token vai no cabeçalho X-AP-Tk, nunca na URL.
+    function tokenDoPainel(esperaMs) {
+        return new Promise(resolve => {
+            const id = 'c' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+            let acabou = false, timer = null, repete = null;
+            const ouvir = ev => {
+                let r = null;
+                try { r = JSON.parse(String((ev && ev.detail) || '')); } catch (e) { return; }
+                if (!r || r.id !== id || typeof r.tk !== 'string' || !/^[0-9a-f]{32}$/i.test(r.tk)) return;
+                fim(r.tk.toLowerCase());
+            };
+            const fim = tk => {
+                if (acabou) return;
+                acabou = true; clearTimeout(timer); clearInterval(repete);
+                try { document.removeEventListener('ap-tk-resposta', ouvir); } catch (e) { }
+                resolve(tk || '');
+            };
+            const pedir = () => { try { document.dispatchEvent(new CustomEvent('ap-tk-pedido', { detail: JSON.stringify({ id: id, nick: String(gd.player.name || ''), mundo: String(gd.world || '') }) })); } catch (e) { } };
+            try { document.addEventListener('ap-tk-resposta', ouvir); } catch (e) { resolve(''); return; }
+            timer = setTimeout(() => fim(''), esperaMs);
+            repete = setInterval(pedir, 400);          // o painel pode ainda estar subindo: pergunta de novo até o tempo acabar
+            pedir();                                   // (depois dos relógios: se a resposta vier na hora, fim() já os desliga)
+        });
+    }
+
+    // 403 NÃO apaga mais a cópia (até a versão anterior apagava). 403 pode ser "sem licença" OU "veio sem token" (EXIGIR_TOKEN
+    // ligado e o painel não respondeu): apagar faria o Hub sumir de quem tem licença. Agora roda a cópia guardada
+    // (se tiver menos de RESERVA_403_MS desde o último download bom) e avisa na tela. Licença revogada continua parando: a
+    // cópia vence em RESERVA_403_MS e, com a ofuscação ligada, a licença embutida nela vence antes disso.
+    const RESERVA_403_MS = 7 * 24 * 60 * 60 * 1000;
+    function avisar403(temCopia) {
+        const msg = 'Carregador do Hub: o servidor recusou (403). Abra ou atualize o painel APOSENTADOS nesta página' +
+            ' (é ele que libera o acesso dos carregadores) ou confira a licença.' + (temCopia ? ' Usando a cópia guardada.' : ' Sem cópia guardada: não carregou.');
+        console.warn('[Carregador do Hub] ' + msg);
+        try {
+            const k = 'ap_carregador_403_hub';
+            const ult = Number(sessionStorage.getItem(k) || 0);
+            if (Date.now() - ult < 30 * 60 * 1000) return;               // na tela, no máximo 1 vez a cada 30 min por aba
+            sessionStorage.setItem(k, String(Date.now()));
+        } catch (e) { }
+        try { if (unsafeWindow.UI && typeof unsafeWindow.UI.ErrorMessage === 'function') unsafeWindow.UI.ErrorMessage(msg, 10000); } catch (e) { }
+    }
+
     // ---- Cache em IndexedDB ----------------------------------------------------------------------
     function idbOpen() {
         return new Promise((res, rej) => {
@@ -68,8 +118,7 @@
             db.transaction(STORE, 'readwrite').objectStore(STORE).put(val, KEY);
         } catch (e) { /* IndexedDB indisponível — segue sem cachear */ }
     }
-    // Apaga a cópia em cache do Hub. Chamada quando a VPS responde 403 (licença negada): sem isto o
-    // Hub cacheado seguiria rodando nesta máquina depois de a licença cair.
+    // Apaga uma cópia em cache do Hub (hoje só a chave antiga, depois do 1º download bom).
     async function idbDel(chave) {
         try {
             const db = await idbOpen();
@@ -95,7 +144,7 @@
     (async () => {
         let cache = await idbGet();
         // Migração (1.3): a chave antiga é lida UMA vez, só como reserva para VPS fora (nunca pula a rede), e apagada no 1º download
-        // bom ou no 403. Depois disso não existe mais.
+        // bom. Depois disso não existe mais.
         let antiga = null;
         if (!cache) { antiga = await idbGet(KEY_ANTIGA); if (!(antiga && antiga.content && antiga.world === gd.world)) antiga = null; }
         if (cache && !daConta(cache)) cache = null;
@@ -118,23 +167,24 @@
 
         // 2. Busca o bundle na VPS (o servidor autoriza pela tribo — pacote_tribo, mesma licença dos scripts).
         const url = `${VPS_BASE_URL}/?nick=${nick}&mundo=${mundo}&tribo=&triboId=${tId}&pasta=${PASTA}&arquivo=${encodeURIComponent(ARQUIVO)}`;
+        const tk = await tokenDoPainel(2500);
         GM_xmlhttpRequest({
             method: 'GET',
             url: url,
+            headers: tk ? { 'X-AP-Tk': tk } : {},
             timeout: 30000,
             onload: async function (resp) {
                 /*
-                 * ⚠️ 403 É LICENÇA NEGADA, NÃO É 'VPS FORA DO AR'.
-                 *
-                 * Todo status != 200 caía no cache velho — e o fallback nem tem idade máxima. Então
-                 * tribo que perdeu a licença (ou venceu a validade) continuava rodando a suíte
-                 * inteira do Hub naquela máquina, indefinidamente. Decisão do dono: só funciona com
-                 * licença. 403 apaga o cache e não executa nada.
+                 * 403 = licença negada OU pedido sem token com EXIGIR_TOKEN ligado (o servidor não diferencia).
+                 * 1.4: não apaga mais a cópia (apagar fazia o Hub sumir de quem tem licença). Roda a cópia guardada
+                 * só se o último download bom tiver menos de RESERVA_403_MS (licença revogada continua parando, com
+                 * prazo; com a ofuscação ligada a licença embutida vence antes) e avisa na tela.
                  */
                 if (resp.status === 403) {
-                    await idbDel();
-                    await idbDel(KEY_ANTIGA);
-                    console.warn('[Hub] licença negada pela VPS (403) — Hub não será carregado.');
+                    const reserva = cache || antiga;
+                    const vale = !!(reserva && reserva.content && Date.now() - (Number(reserva.ts) || 0) < RESERVA_403_MS);
+                    avisar403(vale);
+                    if (vale) executarHub(reserva.content);
                     return;
                 }
                 if (resp.status !== 200) { usarCacheVelhoOuDesistir('HTTP ' + resp.status); return; }
